@@ -1,0 +1,158 @@
+name: Release
+
+# A v* tag builds and publishes. A manual run, or a pull request that touches
+# the packaging, builds and tests everything and publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - Dockerfile
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/theatrus/bambu-discovery-relay
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, nfpm: x86_64, nfpm_sha: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15 }
+          - { arch: arm64, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, nfpm: arm64, nfpm_sha: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      NFPM_VERSION: 2.49.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Version
+        run: |
+          v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $v" >&2
+            exit 1
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          rustup target add "$TARGET"
+          cargo test --locked --target "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+          install -D "target/$TARGET/release/bambu-discovery-relay" "dist/$ARCH/bambu-discovery-relay"
+          if readelf -d "dist/$ARCH/bambu-discovery-relay" | grep NEEDED; then
+            echo "the binary is not static" >&2
+            exit 1
+          fi
+      - name: Package
+        run: |
+          curl -fsSL -o nfpm.tgz "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${{ matrix.nfpm }}.tar.gz"
+          echo "${{ matrix.nfpm_sha }}  nfpm.tgz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/nfpm" out
+          tar -xzf nfpm.tgz -C "$RUNNER_TEMP/nfpm" nfpm
+          for f in deb rpm; do "$RUNNER_TEMP/nfpm/nfpm" package -f packaging/nfpm.yaml -p "$f" -t out/; done
+          d="bambu-discovery-relay-$VERSION-linux-$ARCH"
+          mkdir "$d"
+          cp "dist/$ARCH/bambu-discovery-relay" README.md LICENSE contrib/bambu-discovery-relay.service "$d/"
+          tar --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
+          ls -l out
+      - name: Install the packages
+        run: |
+          sudo apt-get install -y ./out/*.deb
+          bambu-discovery-relay --version | grep -F "$VERSION"
+          systemd-analyze verify /usr/lib/systemd/system/bambu-discovery-relay.service
+          echo 'RELAY_OPTS="--listen lo --forward eth0"' | sudo tee /etc/bambu-discovery-relay.conf
+          sudo systemctl start bambu-discovery-relay
+          sleep 2
+          sudo journalctl -u bambu-discovery-relay --no-pager
+          systemctl is-active bambu-discovery-relay
+          sudo apt-get remove -y bambu-discovery-relay
+          if systemctl is-active bambu-discovery-relay; then exit 1; fi
+          docker run --rm -v "$PWD/out:/out:ro" fedora:latest sh -c \
+            'dnf install -y /out/*.rpm && bambu-discovery-relay --version && dnf remove -y bambu-discovery-relay'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.arch }}
+          path: |
+            dist/
+            out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          merge-multiple: true
+      - name: Checksums and image tags
+        id: meta
+        run: |
+          # Artifacts do not keep file modes.
+          chmod 0755 dist/*/bambu-discovery-relay
+          (cd out && sha256sum -- * | tee SHA256SUMS)
+          v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          {
+            echo "version=$v"
+            echo "tags=$IMAGE:$v,$IMAGE:${v%.*},$IMAGE:latest"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test the image
+        run: |
+          docker buildx build --load -t test .
+          docker run --rm --network host --cap-drop ALL --read-only test --version
+          docker run -d --name t --network host --cap-drop ALL --read-only test --listen lo --forward eth0
+          docker run -d --name s --network host --cap-drop ALL --read-only --user 0 --cap-add NET_RAW \
+            test --listen lo --forward eth0 --port 2022 --search 32108 --device 192.0.2.1
+          sleep 2
+          docker logs t
+          docker logs s
+          test "$(docker inspect -f '{{.State.Running}}' t s | sort -u)" = true
+          docker rm -f t s
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: image
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/theatrus/bambu-discovery-relay
+            org.opencontainers.image.description=Relay Bambu Lab printer discovery between networks
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag'
+        with:
+          subject-path: out/*
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag'
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME"

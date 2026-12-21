@@ -19,6 +19,8 @@ Options:
                       for more than one (default: any source)
   --port <PORT>       Discovery port (default: 2021)
   --verbose           Log every packet relayed or dropped
+  -h, --help          Show this help
+  -V, --version       Show the version
 
 Search relay (needs CAP_NET_RAW):
   --search <PORT>[@<GROUP>]
@@ -28,8 +30,6 @@ Search relay (needs CAP_NET_RAW):
                       directly; repeat for more than one
   --device <IPv4>     A device on the --listen network to copy searches to;
                       repeat for more than one (required with --search)
-  -h, --help          Show this help
-  -V, --version       Show the version
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,41 @@
+[Unit]
+Description=Relay Bambu Lab printer discovery between networks
+Documentation=https://github.com/theatrus/bambu-discovery-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Options come from RELAY_OPTS in this file.
+EnvironmentFile=/etc/bambu-discovery-relay.conf
+ExecStart=/usr/bin/bambu-discovery-relay $RELAY_OPTS
+# The relay exits when an interface is replaced; start it again on the new one.
+Restart=always
+RestartSec=5
+# 2 is a mistake in the options; trying again will not help.
+RestartPreventExitStatus=2
+DynamicUser=yes
+CapabilityBoundingSet=
+# --search needs CAP_NET_RAW: see /etc/bambu-discovery-relay.conf.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

@@ -120,11 +120,62 @@ What else it needs:
   port (PPPP's) is a new flow and needs its own rule, for example UDP from
   the device's address to the client network.
 
-## Running it
+## Installing
 
-`contrib/bambu-discovery-relay.service` is a systemd unit that runs the relay
-as a dynamic user with no capabilities and most of systemd's sandboxing
-switched on. Edit `ExecStart` for your interfaces, then:
+Each [release](https://github.com/theatrus/bambu-discovery-relay/releases)
+has static binaries for x86_64 and arm64 Linux, as `.deb`, `.rpm` and
+`.tar.gz`, with a `SHA256SUMS` file. The packages are not signed with GPG,
+but every file has a build attestation, which the GitHub CLI checks:
+
+```
+gh attestation verify <file> --repo theatrus/bambu-discovery-relay
+```
+
+### deb and rpm
+
+```
+sudo apt install ./bambu-discovery-relay_*_amd64.deb     # Debian, Ubuntu
+sudo dnf install ./bambu-discovery-relay-*.x86_64.rpm    # Fedora, RHEL
+```
+
+Set your interfaces in `/etc/bambu-discovery-relay.conf`, then start it
+(installing the package does not):
+
+```
+sudo systemctl enable --now bambu-discovery-relay
+```
+
+The service runs as a dynamic user with no capabilities and most of
+systemd's sandboxing switched on. `--search` needs one capability; add it
+with `sudo systemctl edit bambu-discovery-relay`:
+
+```
+[Service]
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+```
+
+### Docker
+
+The container must use the host's network, since it binds to the host's
+interfaces:
+
+```
+docker run -d --name bambu-discovery-relay --restart unless-stopped \
+    --network host --cap-drop ALL --read-only \
+    ghcr.io/theatrus/bambu-discovery-relay:latest \
+    --listen iot0 --forward lan0
+```
+
+It runs as an unprivileged user. For `--search`, add
+`--user 0 --cap-add NET_RAW`, because Docker gives added capabilities only
+to root. This needs Docker on Linux itself; Docker Desktop's host network is
+a virtual machine's.
+
+### From source
+
+`contrib/bambu-discovery-relay.service` is the same unit with the options in
+`ExecStart`. Edit it for your interfaces, then:
 
 ```
 cargo build --release
