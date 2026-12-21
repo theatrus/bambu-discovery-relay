@@ -1,10 +1,10 @@
 [package]
 name = "bambu-discovery-relay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Relay Bambu Lab printer discovery broadcasts from one network to others, so slicers find printers on another VLAN"
+description = "Relay Bambu Lab printer discovery, and other devices' search-and-answer discovery, between networks, so apps find devices on another VLAN"
 repository = "https://github.com/theatrus/bambu-discovery-relay"
 readme = "README.md"
 keywords = ["bambu", "3d-printer", "ssdp", "relay", "vlan"]

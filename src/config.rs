@@ -2,6 +2,8 @@
 
 use std::net::Ipv4Addr;
 
+use crate::search::SearchSpec;
+
 pub const DEFAULT_PORT: u16 = 2021;
 
 pub const USAGE: &str = "\
@@ -17,6 +19,15 @@ Options:
                       for more than one (default: any source)
   --port <PORT>       Discovery port (default: 2021)
   --verbose           Log every packet relayed or dropped
+
+Search relay (needs CAP_NET_RAW):
+  --search <PORT>[@<GROUP>]
+                      Copy searches sent to UDP PORT on a --forward interface
+                      (as broadcasts, or to multicast GROUP) to each --device,
+                      keeping the sender's address so the device answers it
+                      directly; repeat for more than one
+  --device <IPv4>     A device on the --listen network to copy searches to;
+                      repeat for more than one (required with --search)
   -h, --help          Show this help
   -V, --version       Show the version
 ";
@@ -74,6 +85,8 @@ pub struct Config {
     pub allow: Vec<Cidr>,
     pub port: u16,
     pub verbose: bool,
+    pub searches: Vec<SearchSpec>,
+    pub devices: Vec<Ipv4Addr>,
 }
 
 impl Config {
@@ -103,6 +116,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut allow = Vec::new();
     let mut port = DEFAULT_PORT;
     let mut verbose = false;
+    let mut searches = Vec::new();
+    let mut devices = Vec::new();
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -128,6 +143,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                     .ok_or("--port must be 1-65535")?
             }
             "--verbose" => verbose = true,
+            "--search" => searches.push(SearchSpec::parse(&value("--search")?)?),
+            "--device" => {
+                let v = value("--device")?;
+                let ip: Ipv4Addr = v
+                    .parse()
+                    .map_err(|_| format!("bad IPv4 address in --device {v:?}"))?;
+                if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback()
+                {
+                    return Err(format!("--device {ip} is not a unicast address"));
+                }
+                devices.push(ip);
+            }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
             other => return Err(format!("unknown option {other:?}")),
@@ -145,12 +172,24 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     }
     forward.sort();
     forward.dedup();
+    if searches.is_empty() != devices.is_empty() {
+        return Err("--search and --device go together".into());
+    }
+    devices.sort();
+    devices.dedup();
+    let mut ports: Vec<u16> = searches.iter().map(|s: &SearchSpec| s.port).collect();
+    ports.sort();
+    if ports.windows(2).any(|w| w[0] == w[1]) {
+        return Err("each --search needs its own port".into());
+    }
     Ok(Parsed::Run(Config {
         listen,
         forward,
         allow,
         port,
         verbose,
+        searches,
+        devices,
     }))
 }
 
@@ -198,6 +237,41 @@ mod tests {
         assert!(parse(args("--listen iot0 --forward lan0 --bogus")).is_err());
         assert!(parse(args("--listen a/b --forward lan0")).is_err());
         assert!(parse(args("--listen abcdefghijklmnop --forward lan0")).is_err());
+    }
+
+    #[test]
+    fn parses_searches() {
+        let Parsed::Run(c) = parse(args(
+            "--listen iot0 --forward lan0 --search 32108 --search=25353@239.0.1.251 \
+             --device 192.0.2.20 --device 192.0.2.10 --device 192.0.2.20",
+        ))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(c.searches.len(), 2);
+        assert_eq!(
+            c.devices,
+            vec![Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 20)]
+        );
+        let Parsed::Run(c) = parse(args("--listen iot0 --forward lan0")).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(c.searches.is_empty());
+    }
+
+    #[test]
+    fn refuses_bad_searches() {
+        let base = "--listen iot0 --forward lan0";
+        for extra in [
+            "--search 32108",
+            "--device 192.0.2.10",
+            "--search 32108 --search 32108@239.0.1.1 --device 192.0.2.10",
+            "--search 32108 --device 255.255.255.255",
+            "--search 32108 --device 239.0.1.251",
+            "--search 32108 --device 192.0.2",
+        ] {
+            assert!(parse(args(&format!("{base} {extra}"))).is_err(), "{extra}");
+        }
     }
 
     #[test]

@@ -5,20 +5,27 @@
 //! Only announcements that name their sender as the printer's address are
 //! relayed, each source is rate limited, and nothing is relayed back the
 //! other way.
+//!
+//! With `--search`, it also copies device searches the other way, from the
+//! client networks to named devices, keeping the client's address (see
+//! `search`).
 
 mod announcement;
 mod config;
+mod search;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
 use announcement::{MAX_PACKET, check};
 use config::{Config, Parsed};
+use search::{MAX_PAYLOAD, SearchSpec, source_ok, udp_datagram};
 
 /// How often to check that the interfaces are still the ones the sockets
 /// were bound to. A VLAN or bridge that is deleted and created again gets a
@@ -33,6 +40,11 @@ const BURST: f64 = 5.0;
 /// Bound on the per-source tables, so a flood of spoofed sources cannot grow
 /// memory without limit.
 const MAX_TRACKED: usize = 1024;
+
+/// Per-client rate limit for searches. An app may send a search to several
+/// groups and repeat it every second or so while its search screen is open.
+const SEARCH_RATE_PER_SEC: f64 = 4.0;
+const SEARCH_BURST: f64 = 16.0;
 
 fn main() -> ExitCode {
     let config = match config::parse(std::env::args().skip(1)) {
@@ -92,12 +104,20 @@ fn forward_socket(iface: &str) -> io::Result<UdpSocket> {
 
 struct RateLimiter {
     buckets: HashMap<Ipv4Addr, (f64, Instant)>,
+    rate: f64,
+    burst: f64,
 }
 
 impl RateLimiter {
     fn new() -> Self {
+        Self::with(RATE_PER_SEC, BURST)
+    }
+
+    fn with(rate: f64, burst: f64) -> Self {
         RateLimiter {
             buckets: HashMap::new(),
+            rate,
+            burst,
         }
     }
 
@@ -105,9 +125,9 @@ impl RateLimiter {
         if self.buckets.len() >= MAX_TRACKED && !self.buckets.contains_key(&ip) {
             self.buckets.clear();
         }
-        let (tokens, last) = self.buckets.entry(ip).or_insert((BURST, now));
-        let refill = now.saturating_duration_since(*last).as_secs_f64() * RATE_PER_SEC;
-        *tokens = (*tokens + refill).min(BURST);
+        let (tokens, last) = self.buckets.entry(ip).or_insert((self.burst, now));
+        let refill = now.saturating_duration_since(*last).as_secs_f64() * self.rate;
+        *tokens = (*tokens + refill).min(self.burst);
         *last = now;
         if *tokens >= 1.0 {
             *tokens -= 1.0;
@@ -143,6 +163,10 @@ fn run(config: &Config) -> io::Result<()> {
         })
         .collect::<io::Result<Vec<_>>>()?;
     let destination = SocketAddrV4::new(Ipv4Addr::BROADCAST, config.port);
+
+    if !config.searches.is_empty() {
+        start_search_relay(config)?;
+    }
 
     let allow = if config.allow.is_empty() {
         "any source".to_string()
@@ -257,6 +281,140 @@ fn run(config: &Config) -> io::Result<()> {
             }
             if rejected.len() >= MAX_TRACKED {
                 rejected.clear();
+            }
+        }
+    }
+}
+
+/// Open the sockets for the search relay and start one thread per search
+/// port and client interface. Any failure to set up stops the relay; a
+/// failure later, while receiving, exits the process.
+fn start_search_relay(config: &Config) -> io::Result<()> {
+    // IPPROTO_RAW: send-only, and we write the IP header ourselves.
+    let raw = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(255))).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("raw socket for --search (needs CAP_NET_RAW): {e}"),
+        )
+    })?;
+    raw.bind_device(Some(config.listen.as_bytes()))
+        .map_err(|e| io::Error::new(e.kind(), format!("bind to {}: {e}", config.listen)))?;
+    let raw = Arc::new(raw);
+    let devices: Arc<[Ipv4Addr]> = config.devices.clone().into();
+
+    let mut started = Vec::new();
+    for spec in &config.searches {
+        for iface in &config.forward {
+            let rx = search_socket(iface, *spec)?;
+            started.push(format!("{spec} on {iface}"));
+            let raw = Arc::clone(&raw);
+            let devices = Arc::clone(&devices);
+            let iface = iface.clone();
+            let spec = *spec;
+            let verbose = config.verbose;
+            std::thread::spawn(move || {
+                let e = search_loop(&rx, &raw, &devices, spec, &iface, verbose);
+                eprintln!("error: search relay for {spec} on {iface}: {e}");
+                std::process::exit(1);
+            });
+        }
+    }
+    eprintln!(
+        "relaying searches to UDP {} to {} on {}",
+        started.join(", "),
+        config
+            .devices
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        config.listen
+    );
+    Ok(())
+}
+
+fn search_socket(iface: &str, spec: SearchSpec) -> io::Result<UdpSocket> {
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_reuse_address(true)?;
+    s.bind_device(Some(iface.as_bytes()))
+        .map_err(|e| io::Error::new(e.kind(), format!("bind to {iface}: {e}")))?;
+    s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, spec.port).into())
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("listen on {iface} port {}: {e}", spec.port),
+            )
+        })?;
+    if let Some(group) = spec.group {
+        let index = ifindex(iface)?;
+        s.join_multicast_v4_n(&group, &socket2::InterfaceIndexOrAddress::Index(index))
+            .map_err(|e| io::Error::new(e.kind(), format!("join {group} on {iface}: {e}")))?;
+    }
+    Ok(s.into())
+}
+
+/// Receive searches on `rx` and send a copy of each to every device, from
+/// the client's own address and port. Returns only on a receive error.
+fn search_loop(
+    rx: &UdpSocket,
+    raw: &Socket,
+    devices: &[Ipv4Addr],
+    spec: SearchSpec,
+    iface: &str,
+    verbose: bool,
+) -> io::Error {
+    let mut buf = vec![0u8; MAX_PAYLOAD + 1];
+    let mut limiter = RateLimiter::with(SEARCH_RATE_PER_SEC, SEARCH_BURST);
+    // Clients already logged, and (client, kind) of rejections logged.
+    let mut clients: HashSet<Ipv4Addr> = HashSet::new();
+    let mut rejected: HashSet<(Ipv4Addr, &'static str)> = HashSet::new();
+    let mut last_error_log: Option<Instant> = None;
+    loop {
+        let (n, from) = match rx.recv_from(&mut buf) {
+            Ok((n, SocketAddr::V4(from))) => (n, from),
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return io::Error::new(e.kind(), format!("receive: {e}")),
+        };
+        let now = Instant::now();
+        let src = *from.ip();
+        let why = if !source_ok(src, devices) {
+            Some(("source", "not a client address"))
+        } else if n > MAX_PAYLOAD {
+            Some(("size", "too large"))
+        } else if !limiter.allow(src, now) {
+            Some(("rate", "over the rate limit"))
+        } else {
+            None
+        };
+        if let Some((kind, reason)) = why {
+            if verbose || note(&mut rejected, src, kind) {
+                eprintln!("search on {spec} from {from} via {iface} dropped: {reason}");
+            }
+            if rejected.len() >= MAX_TRACKED {
+                rejected.clear();
+            }
+            continue;
+        }
+        if clients.len() >= MAX_TRACKED {
+            clients.clear();
+        }
+        if verbose || clients.insert(src) {
+            eprintln!(
+                "search on {spec} from {from} via {iface}: copying {n} bytes to {} device(s)",
+                devices.len()
+            );
+        }
+        for device in devices {
+            let dst = SocketAddrV4::new(*device, spec.port);
+            let packet = udp_datagram(from, dst, &buf[..n]);
+            if let Err(e) = raw.send_to(&packet, &dst.into()) {
+                let quiet = last_error_log
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(60));
+                if !quiet {
+                    eprintln!("search copy to {dst} failed: {e}");
+                    last_error_log = Some(now);
+                }
             }
         }
     }

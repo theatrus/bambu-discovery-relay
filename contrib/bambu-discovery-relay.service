@@ -12,6 +12,10 @@ Restart=always
 RestartSec=5
 DynamicUser=yes
 CapabilityBoundingSet=
+# With --search the relay sends from its clients' addresses, which needs a
+# raw socket. Replace the line above with these two:
+#CapabilityBoundingSet=CAP_NET_RAW
+#AmbientCapabilities=CAP_NET_RAW
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

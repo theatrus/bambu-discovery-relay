@@ -12,6 +12,11 @@ them again on one or more others. It is a single static binary with one
 dependency ([`socket2`](https://crates.io/crates/socket2)), needs no
 privileges, and relays in one direction only.
 
+It can also relay **searches** the other way, for devices that are found by
+question and answer rather than by announcement (newer xTool machines, and
+eufyMake and other devices that use the "PPPP" peer-to-peer library). See
+[Relaying searches](#relaying-searches); that part needs `CAP_NET_RAW`.
+
 ## What it relays
 
 An announcement looks like this:
@@ -51,6 +56,14 @@ bambu-discovery-relay --listen <IFACE> --forward <IFACE> [options]
                       repeat for more than one (default: any source)
   --port <PORT>       Discovery port (default: 2021)
   --verbose           Log every packet relayed or dropped
+
+Search relay (needs CAP_NET_RAW):
+  --search <PORT>[@<GROUP>]
+                      Copy searches sent to UDP PORT on a --forward interface
+                      (as broadcasts, or to multicast GROUP) to each --device,
+                      keeping the sender's address; repeat for more than one
+  --device <IPv4>     A device on the --listen network to copy searches to;
+                      repeat for more than one (required with --search)
 ```
 
 For example, printers on `iot0` with fixed addresses, slicers on `lan0`:
@@ -62,6 +75,50 @@ bambu-discovery-relay --listen iot0 --forward lan0 \
 
 It logs each printer when it first appears and when its address or name
 changes, and each kind of rejected packet once per source.
+
+## Relaying searches
+
+Some devices never announce themselves. The app sends a search to a
+broadcast or multicast address, and each device that hears it answers the
+sender directly. With `--search`, the relay listens for these searches on
+the `--forward` interfaces and sends a copy of each, by unicast, to every
+`--device` on the `--listen` network. The copy keeps the app's own address
+and port as its source, so the device answers the app, through the router,
+just as it would on one network. Answering on the device's behalf would not
+do: some apps take the device's address from where the answer came from.
+
+Searches tested so far:
+
+| Devices | Option | How the device answers |
+|---|---|---|
+| xTool machines on newer firmware (WebSocket on TCP 28900) | `--search 25353@239.0.1.251` | encrypted JSON, from UDP 25353 |
+| eufyMake, and other devices using the PPPP library | `--search 32108` | `PunchPkt`, from a random UDP port |
+
+xTool Creative Space sends the same search to several multicast groups; the
+relay needs to hear only one of them. Older xTool machines take a plain JSON
+search on UDP 20000 that names the address to answer (`--search 20000`,
+untested).
+
+Every search goes to every device. A device ignores searches meant for
+other kinds, so one list will do, and you can run a second copy of the relay
+(with `--port` set to an unused port) if you would rather keep them apart.
+
+Checks on each search: the sender must be a unicast address and not one of
+the devices, the payload at most 1472 bytes, and each sender is limited to
+four searches a second, in bursts of up to sixteen.
+
+What else it needs:
+
+- **`CAP_NET_RAW`**, to send with the app's address. In the systemd unit,
+  set `CapabilityBoundingSet=CAP_NET_RAW` and `AmbientCapabilities=CAP_NET_RAW`.
+- **The firewall must let the searches reach the relay**: UDP to each
+  search port, arriving on the forward interfaces (multicast, for a
+  `PORT@GROUP` search).
+- **The firewall must let the answers through** from the devices to the
+  client network. The copy leaves the router, so connection tracking takes
+  an answer from the same port (xTool's) as a reply. An answer from another
+  port (PPPP's) is a new flow and needs its own rule, for example UDP from
+  the device's address to the client network.
 
 ## Running it
 
@@ -96,8 +153,10 @@ hear anything; the unit's `Restart=always` brings it back on the new one.
 ## Limits
 
 - IPv4 only; the printers announce over IPv4.
-- It relays only the printers' own announcements. It does not answer
-  searches or change packets in any way.
+- It does not change announcements or searches, and does not answer
+  searches itself.
+- Searches go to the devices you name, not to a broadcast on the device
+  network, so a new device must be added with `--device`.
 - Linux only, since it binds sockets to interfaces.
 
 ## License
