@@ -1,0 +1,20 @@
+[package]
+name = "bambu-discovery-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Relay Bambu Lab printer discovery broadcasts from one network to others, so slicers find printers on another VLAN"
+repository = "https://github.com/theatrus/bambu-discovery-relay"
+readme = "README.md"
+keywords = ["bambu", "3d-printer", "ssdp", "relay", "vlan"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
