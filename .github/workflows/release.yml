@@ -116,14 +116,14 @@ jobs:
           docker buildx build --load -t test .
           docker run --rm --network host --cap-drop ALL --read-only test --version
           nic=$(ip -o route show default | awk '{print $5; exit}')
-          docker run -d --name t --network host --cap-drop ALL --read-only test --listen lo --forward "$nic"
-          docker run -d --name s --network host --cap-drop ALL --read-only --user 0 --cap-add NET_RAW \
+          docker run -d --name relay --network host --cap-drop ALL --read-only test --listen lo --forward "$nic"
+          docker run -d --name search --network host --cap-drop ALL --read-only --user 0 --cap-add NET_RAW \
             test --listen lo --forward "$nic" --port 2022 --search 32108 --device 192.0.2.1
           sleep 2
-          docker logs t
-          docker logs s
-          test "$(docker inspect -f '{{.State.Running}}' t s | sort -u)" = true
-          docker rm -f t s
+          docker logs relay
+          docker logs search
+          test "$(docker inspect -f '{{.State.Running}}' relay search | sort -u)" = true
+          docker rm -f relay search
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.ref_type == 'tag'
         with:
