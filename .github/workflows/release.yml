@@ -67,7 +67,8 @@ jobs:
           sudo apt-get install -y ./out/*.deb
           bambu-discovery-relay --version | grep -F "$VERSION"
           systemd-analyze verify /usr/lib/systemd/system/bambu-discovery-relay.service
-          echo 'RELAY_OPTS="--listen lo --forward eth0"' | sudo tee /etc/bambu-discovery-relay.conf
+          nic=$(ip -o route show default | awk '{print $5; exit}')
+          echo "RELAY_OPTS=\"--listen lo --forward $nic\"" | sudo tee /etc/bambu-discovery-relay.conf
           sudo systemctl start bambu-discovery-relay
           sleep 2
           sudo journalctl -u bambu-discovery-relay --no-pager
@@ -114,9 +115,10 @@ jobs:
         run: |
           docker buildx build --load -t test .
           docker run --rm --network host --cap-drop ALL --read-only test --version
-          docker run -d --name t --network host --cap-drop ALL --read-only test --listen lo --forward eth0
+          nic=$(ip -o route show default | awk '{print $5; exit}')
+          docker run -d --name t --network host --cap-drop ALL --read-only test --listen lo --forward "$nic"
           docker run -d --name s --network host --cap-drop ALL --read-only --user 0 --cap-add NET_RAW \
-            test --listen lo --forward eth0 --port 2022 --search 32108 --device 192.0.2.1
+            test --listen lo --forward "$nic" --port 2022 --search 32108 --device 192.0.2.1
           sleep 2
           docker logs t
           docker logs s
